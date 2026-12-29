@@ -27,7 +27,7 @@ The 3D environment and character logic live in `main.tscn` and `main.gd`, export
 - **Integrated Laugh Track:** Plays randomized audience laughter after AI-tagged punchlines.
 
 ### 3. Deployment (`.github/workflows/deploy-pages.yml`)
-Exports the Godot `Web` preset (cached — an episode-bake commit that only touches `shows/` skips the re-export) and publishes it alongside `shows/` to GitHub Pages. A small menu (injected via the export preset's `html/head_include`) lets visitors pick an episode; the default is to autoplay a random one.
+Exports the Godot `Web` preset (cached — an episode-bake commit that only touches `shows/` skips the re-export) and publishes it alongside `shows/` to GitHub Pages. The page controls live in `player/`: a seek bar divided into scenes, captions, volume, full screen and an episode list. The site opens on a random episode, then plays on through the list; `?ep=ep0003` links straight to one.
 
 ## 🚀 Local Development
 
