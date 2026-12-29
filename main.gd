@@ -93,12 +93,34 @@ var http_audio: HTTPRequest
 var _web_fetch_next_id := 0
 var _web_window: JavaScriptObject  # cached window interface, Web only
 var episode_base_url := ""
+var episode_id := ""
 var episode_events: Array = []
 var episode_index := 0
-# Set by request_episode() (called from JS via the browser menu) to interrupt
-# the currently-playing episode and jump to a specific one.
+# The timeline: when each event starts, and the total, in seconds. Built from
+# _event_duration(), which is also what the handlers below wait on, so a
+# position on the player's progress bar always means one exact moment.
+var event_starts: Array[float] = []
+var episode_length := 0.0
+
+# --- Transport (play/pause/seek) -------------------------------------------
+# event_elapsed is how far we are into the current event. It is advanced from
+# real time in _tick_clock, and stands still while paused or while a line's
+# audio is still downloading, so nothing in the sequencer uses a SceneTreeTimer.
+var event_elapsed := 0.0
+var clock_ms := 0.0      # pausable replacement for Time.get_ticks_msec()
+var last_tick_ms := 0
+var user_paused := false
+var buffering := false
+var load_failed := false
+var up_next_id := ""     # set during the gap after an episode ends
+var pending_seek := -1.0 # seconds, or < 0 for none
+# Set by request_episode() to interrupt the current episode and jump to another.
 var pending_forced_id := ""
 var skip_current_episode := false
+# Must stay referenced: Godot frees a JavaScriptBridge callback as soon as the
+# last GDScript reference goes away, and calling it from JS then does nothing.
+var _js_command_cb: JavaScriptObject
+var _last_state_push_ms := 0
 
 # Close-up camera currently tracking a speaking actor (null = wide shot).
 var active_cam: Camera3D = null
@@ -125,27 +147,51 @@ func _ready() -> void:
 
 	subtitle_label = get_node_or_null("SubtitleLayer/SubtitleLabel")
 
-	if has_node("Alan/VoiceA"): $Alan/VoiceA.finished.connect(_on_voice_finished.bind("A"))
-	if has_node("Bridgette/VoiceB"): $Bridgette/VoiceB.finished.connect(_on_voice_finished.bind("B"))
-	if has_node("Kessler/VoiceK"): $Kessler/VoiceK.finished.connect(_on_voice_finished.bind("K"))
+	http_manifest = _make_http()
+	http_episode = _make_http()
+	http_audio = _make_http()
 
-	http_manifest = HTTPRequest.new(); add_child(http_manifest)
-	http_episode = HTTPRequest.new(); add_child(http_episode)
-	http_audio = HTTPRequest.new(); add_child(http_audio)
+	# process_frame keeps firing while the tree is paused, unlike _process.
+	last_tick_ms = Time.get_ticks_msec()
+	get_tree().process_frame.connect(_tick_clock)
 
 	if OS.has_feature("web"):
 		_web_window = JavaScriptBridge.get_interface("window")
-		# Let the in-page menu (injected via html/head_include, see
-		# export_presets.cfg) tell a running instance to jump to a specific
-		# episode without reloading the page.
-		_web_window.godot_load_episode = JavaScriptBridge.create_callback(_js_load_episode)
+		_js_command_cb = JavaScriptBridge.create_callback(_js_player_command)
+		_web_window.godotPlayerCommand = _js_command_cb
+		# The page (player/player.js) owns the controls: wait for its Play
+		# button, which is also the gesture browsers require before audio.
+		_set_paused(true)
+		_web_window.godotPlayerReady(JSON.stringify(_pacing()))
 
 	_sequencer_main_loop()
+
+func _make_http() -> HTTPRequest:
+	var req := HTTPRequest.new()
+	req.process_mode = Node.PROCESS_MODE_ALWAYS  # seeking while paused still downloads
+	add_child(req)
+	return req
+
+func _now_ms() -> int:
+	return int(clock_ms)
+
+func _tick_clock() -> void:
+	# Real time rather than _process's delta, which Godot caps on slow frames —
+	# the audio doesn't slow down with the renderer, so neither can this.
+	var now := Time.get_ticks_msec()
+	var dt := minf((now - last_tick_ms) / 1000.0, 1.0)
+	last_tick_ms = now
+	if not user_paused:
+		clock_ms += dt * 1000.0
+		if not buffering:
+			event_elapsed += dt
+	if now - _last_state_push_ms >= 100:
+		_push_player_state()
 
 func _init_actor(id: String, node: Node3D, anim_path: String, fixed_scene: String = "") -> void:
 	if not node: return
 	var body := node.get_node_or_null("Body" + id) as Node3D
-	var now := Time.get_ticks_msec()
+	var now := _now_ms()
 
 	# Collect the facial parts so the mouth and eyes can be driven from code.
 	var mouth = body.get_node_or_null("Mouth" + id) if body else null
@@ -177,7 +223,6 @@ func _init_actor(id: String, node: Node3D, anim_path: String, fixed_scene: Strin
 		"speed": WALK_SPEED,
 		"next_decision_time": now + randi_range(1000, 3000),
 		"speaking": false,
-		"speak_until": 0,
 		# Reactions (code-driven, like the mouth/blinks — no clip animates the
 		# head or the body's Y, so these can't fight the AnimationPlayer).
 		"head_base_rot_x": head.rotation_degrees.x if head else 0.0,
@@ -195,8 +240,7 @@ func _process(delta: float) -> void:
 		_update_reactions(id)
 	_update_active_camera()
 	# Single clearing point for the subtitle: it rides the same "speaking" flag
-	# as the mouth flap, so both the finished signal and the speak_until watchdog
-	# hide it automatically.
+	# as the mouth flap.
 	if subtitle_actor != "" and actors.has(subtitle_actor) and not actors[subtitle_actor]["speaking"]:
 		_hide_subtitle()
 
@@ -210,12 +254,7 @@ func _update_active_camera() -> void:
 
 func _update_face(id: String) -> void:
 	var data = actors[id]
-	var now = Time.get_ticks_msec()
-
-	# Watchdog: force-clear a "speaking" state that outlived its clip (e.g. if the
-	# AudioStreamPlayer's `finished` signal never arrived for a degenerate clip).
-	if data["speaking"] and data["speak_until"] > 0 and now > data["speak_until"]:
-		data["speaking"] = false
+	var now = _now_ms()
 
 	# Mouth: open/close flap while speaking, settle closed otherwise.
 	var mouth = data["mouth"]
@@ -243,7 +282,7 @@ func _update_reactions(id: String) -> void:
 	var head: Node3D = data["head"]
 	if head == null:
 		return
-	var now = Time.get_ticks_msec()
+	var now = _now_ms()
 
 	if now < data["react_end"]:
 		var t: float = float(now - data["react_start"]) / float(data["react_end"] - data["react_start"])
@@ -272,34 +311,105 @@ func _update_reactions(id: String) -> void:
 
 func _start_react(id: String, kind: String, duration_ms: int) -> void:
 	var data = actors[id]
-	var now = Time.get_ticks_msec()
+	var now = _now_ms()
 	data["react_kind"] = kind
 	data["react_start"] = now
 	data["react_end"] = now + duration_ms
 
-func _js_load_episode(args: Array) -> void:
-	# Called from the in-page episode menu (injected via the Web export
-	# preset's html/head_include, see export_presets.cfg) via JavaScriptBridge.
-	if args.size() > 0:
-		request_episode(str(args[0]))
+func _js_player_command(args: Array) -> void:
+	# window.godotPlayerCommand(name, value), called by player/player.js.
+	if args.is_empty():
+		return
+	var value = args[1] if args.size() > 1 else null
+	match str(args[0]):
+		"play":
+			# Pressing play once an episode is over replays it.
+			if up_next_id != "":
+				request_seek(0.0)
+			_set_paused(false)
+		"resume":
+			_set_paused(false)
+		"pause":
+			_set_paused(true)
+		"seek":
+			request_seek(float(value))
+		"load":
+			request_episode(str(value))
+			_set_paused(false)
+		"volume":
+			var v := clampf(float(value), 0.0, 1.0)
+			AudioServer.set_bus_volume_db(0, linear_to_db(v))
+			AudioServer.set_bus_mute(0, v <= 0.0)
+	_push_player_state()
+
+func _set_paused(paused: bool) -> void:
+	# Pausing the tree freezes walking, animations and every audio player where
+	# they are; the sequencer itself waits on event_elapsed, which stops too.
+	user_paused = paused
+	get_tree().paused = paused
 
 func request_episode(id: String) -> void:
 	pending_forced_id = id
+	pending_seek = -1.0
 	skip_current_episode = true
 
+func request_seek(seconds: float) -> void:
+	if not event_starts.is_empty():
+		pending_seek = clampf(seconds, 0.0, episode_length)
+
+func _interrupted() -> bool:
+	return skip_current_episode or pending_seek >= 0.0
+
+func _position() -> float:
+	if pending_seek >= 0.0:
+		return pending_seek
+	if episode_index >= event_starts.size():
+		return episode_length
+	var ev: Dictionary = episode_events[episode_index]
+	return event_starts[episode_index] + minf(event_elapsed, _event_duration(ev))
+
+func _push_player_state() -> void:
+	_last_state_push_ms = Time.get_ticks_msec()
+	if _web_window == null:
+		return
+	_web_window.godotPlayerState(JSON.stringify({
+		"ep": pending_forced_id if pending_forced_id != "" else episode_id,
+		"pos": _position() if pending_forced_id == "" else 0.0,
+		"len": episode_length if pending_forced_id == "" else 0.0,
+		"paused": user_paused,
+		"buffering": buffering or skip_current_episode or episode_events.is_empty(),
+		"error": load_failed,
+		"next": up_next_id,
+		"next_in": maxf(SEQ_STINGER_GAP - event_elapsed, 0.0) if up_next_id != "" else 0.0,
+	}))
+
+func _pacing() -> Dictionary:
+	# Seconds per event type, so the page can lay out any episode's timeline
+	# with these same numbers. play_audio adds the clip's own duration_s.
+	return {
+		"set_scene": ESTABLISH_PAN + SEQ_SCENE_HOLD,
+		"skit_boundary": SEQ_SKIT_INTRO_PAUSE,
+		"play_audio": SEQ_LINE_PAUSE,
+		"trigger_laugh": SEQ_LAUGH_WAIT + SEQ_POST_LAUGH_PAUSE,
+		"play_stinger": SEQ_STINGER_GAP,
+	}
+
+func _event_duration(ev: Dictionary) -> float:
+	return float(_pacing().get(ev.get("type", ""), 0.0)) + float(ev.get("duration_s", 0.0))
+
+func _build_timeline() -> void:
+	event_starts.clear()
+	episode_length = 0.0
+	for ev in episode_events:
+		event_starts.append(episode_length)
+		episode_length += _event_duration(ev)
+
 func _get_requested_episode_id() -> String:
-	# Deep link support: ?ep=<id> in the page URL picks a specific episode on
-	# first load instead of a random one.
+	# On the web the page picks the first episode (?ep=<id>, or random) so it can
+	# show the title while the engine is still downloading. "" => pick here.
 	if not OS.has_feature("web"):
 		return ""
-	var qs = JavaScriptBridge.eval("window.location.search", true)
-	if typeof(qs) != TYPE_STRING or not qs.begins_with("?"):
-		return ""
-	for pair in qs.substr(1).split("&"):
-		var kv = pair.split("=")
-		if kv.size() == 2 and kv[0] == "ep":
-			return kv[1].uri_decode()
-	return ""
+	return str(_web_window.playerInitialEpisode())
 
 func _resolve_url(path: String) -> String:
 	# Godot's HTTPRequest (even under Web export) needs a fully absolute URL —
@@ -316,21 +426,15 @@ func _resolve_url(path: String) -> String:
 
 func _web_fetch(kind: String, url: String) -> Variant:
 	# Drives the browser's native fetch() via a JS function injected in
-	# html/head_include (export_presets.cfg), since Godot's own HTTPRequest
+	# player/player.js, since Godot's own HTTPRequest
 	# can't be used for Web fetches here — GitHub Pages gzips responses, the
 	# browser's fetch() already decompresses them, but Godot's own HTTPClient
 	# on Web still tries to gzip-decode the already-decoded body and fails.
 	# Returns raw text (kind="text") or a PackedByteArray decoded from base64
 	# (kind="binary"), or null on failure.
 	#
-	# This polls a plain JS object via repeated eval() round-trips instead of
-	# using JavaScriptBridge.create_callback() for the completion signal.
-	# create_callback here reliably registered (typeof checks confirmed a
-	# real bound function) and the triggering call never threw, but the
-	# callback itself was never observed to fire for the async fetch
-	# continuation — while plain JavaScriptBridge.eval() round-trips (queried
-	# every frame) worked reliably in every isolated test. Root cause not
-	# fully identified; polling sidesteps it entirely.
+	# This polls a plain JS object via repeated eval() round-trips rather than
+	# using a JavaScriptBridge.create_callback() completion callback.
 	var id := _web_fetch_next_id
 	_web_fetch_next_id += 1
 	var fn := "window.__webFetchText" if kind == "text" else "window.__webFetchBinary"
@@ -338,6 +442,9 @@ func _web_fetch(kind: String, url: String) -> Variant:
 	var res: Dictionary = {}
 	while res.is_empty():
 		await get_tree().process_frame
+		if kind == "binary" and _interrupted():
+			JavaScriptBridge.eval("window.__webFetchCancel(%d)" % id, true)
+			return null
 		var raw = JavaScriptBridge.eval("JSON.stringify(window.__webFetchResults[%d] || null)" % id, true)
 		if typeof(raw) == TYPE_STRING and raw != "null":
 			var json := JSON.new()
@@ -380,87 +487,195 @@ func _pick_episode(episodes: Array, forced_id: String) -> Variant:
 				return e
 	return episodes[randi() % episodes.size()]
 
+func _next_episode_id(episodes: Array, id: String) -> String:
+	for i in episodes.size():
+		if episodes[i].get("id", "") == id:
+			return episodes[(i + 1) % episodes.size()].get("id", "")
+	return ""
+
 func _sequencer_main_loop() -> void:
 	# Single long-lived loop (not recursive) so playing episodes indefinitely
-	# never grows the call/await stack. See CLAUDE.md "Episode sequencer".
+	# never grows the call/await stack. See AGENTS.md "Playback flow".
 	var forced_id := _get_requested_episode_id()
 	while true:
 		if pending_forced_id != "":
 			forced_id = pending_forced_id
 			pending_forced_id = ""
+			load_failed = false
 		skip_current_episode = false
+		pending_seek = -1.0
+		up_next_id = ""
+		_stop_all_sound()
+		episode_events = []
+		_build_timeline()
+		if forced_id != "":
+			episode_id = forced_id
 
 		var manifest = await _fetch_json(http_manifest, "shows/manifest.json")
 		var episodes: Array = manifest.get("episodes", []) if typeof(manifest) == TYPE_DICTIONARY else []
-		if episodes.is_empty():
-			await get_tree().create_timer(SEQ_RETRY_WAIT).timeout
-			continue
-
-		var chosen = _pick_episode(episodes, forced_id)
-		forced_id = ""  # only honor the deep link/forced pick once
-
+		var chosen = _pick_episode(episodes, forced_id) if not episodes.is_empty() else null
 		var ep_path: String = chosen.get("path", "") if typeof(chosen) == TYPE_DICTIONARY else ""
 		var episode = null
 		if ep_path != "":
 			episode = await _fetch_json(http_episode, ep_path)
-		episode_events = episode.get("events", []) if typeof(episode) == TYPE_DICTIONARY else []
-		if episode_events.is_empty():
-			await get_tree().create_timer(SEQ_RETRY_WAIT).timeout
+		if skip_current_episode:
+			continue  # another episode was requested while this one loaded
+		var events: Array = episode.get("events", []) if typeof(episode) == TYPE_DICTIONARY else []
+		events = events.filter(func(e): return typeof(e) == TYPE_DICTIONARY)
+		load_failed = events.is_empty()
+		if load_failed:
+			await _retry_wait()  # forced_id is kept, so this retries the same episode
 			continue
+
+		episode_id = chosen.get("id", "")
 		episode_base_url = ep_path.get_base_dir() + "/"
+		episode_events = events
+		_build_timeline()
+		_restore_stage_at(0)
 
-		episode_index = 0
-		while episode_index < episode_events.size() and not skip_current_episode:
-			var ev = episode_events[episode_index]
+		while not skip_current_episode:
+			await _play_events()
+			if skip_current_episode:
+				break
+			# The gap before the next episode. Seeking back out of it resumes this one.
+			up_next_id = _next_episode_id(episodes, episode_id)
+			await _hold_until(SEQ_STINGER_GAP)
+			var seeked_back := pending_seek >= 0.0
+			forced_id = up_next_id
+			up_next_id = ""
+			if not seeked_back:
+				break
+
+func _play_events() -> void:
+	# Walk the event list from episode_index to the end, honoring seeks.
+	episode_index = 0
+	event_elapsed = 0.0
+	while not skip_current_episode:
+		if pending_seek >= 0.0:
+			_apply_seek()
+		if episode_index >= episode_events.size():
+			return
+		await _handle_baked_event(episode_events[episode_index])
+		if not _interrupted():
 			episode_index += 1
-			if typeof(ev) == TYPE_DICTIONARY:
-				await _handle_baked_event(ev)
+			event_elapsed = 0.0
 
-		if not skip_current_episode:
-			await get_tree().create_timer(SEQ_STINGER_GAP).timeout
+func _apply_seek() -> void:
+	var t := pending_seek
+	pending_seek = -1.0
+	_stop_all_sound()
+	# Last event starting at or before t; the very end lands past the last one.
+	episode_index = episode_events.size()
+	event_elapsed = 0.0
+	if t < episode_length:
+		episode_index = event_starts.bsearch(t, false) - 1
+		event_elapsed = t - event_starts[episode_index]
+	_restore_stage_at(episode_index)
+
+func _restore_stage_at(index: int) -> void:
+	# Rebuild what the skipped events would have left behind: which set we're in,
+	# and whether Kessler has already made his entrance on this grocery visit.
+	var scene := "apartment"  # bake_episode.py's DEFAULT_SCENE: no opening set_scene
+	var kessler_in := false
+	for i in index:
+		var ev: Dictionary = episode_events[i]
+		if ev.get("type", "") == "set_scene" and SCENES.has(ev.get("scene", "")):
+			scene = ev["scene"]
+			kessler_in = false
+		elif ev.get("type", "") == "play_audio" and ev.get("actor", "") == "K":
+			kessler_in = scene == "grocery"
+	var kessler_is_in: bool = actors.has("K") and actors["K"]["state"] != State.OFFSTAGE
+	if scene != current_scene or kessler_is_in != kessler_in:
+		_teleport_to_scene(scene)
+		current_scene = scene
+		if kessler_in and actors.has("K"):
+			actors["K"]["node"].position = SCENES["grocery"]["spawn_k"]
+			actors["K"]["target"] = SCENES["grocery"]["spawn_k"]
+			actors["K"]["state"] = State.WANDERING
+	_cut_to_wide()
+
+func _hold_until(seconds: float) -> void:
+	# Wait for the current event's clock to reach `seconds` (or an interruption).
+	while event_elapsed < seconds and not _interrupted():
+		await get_tree().process_frame
+
+func _wait_while_paused() -> void:
+	# Seeking while paused shows the new moment but must not start its sound.
+	while user_paused and not _interrupted():
+		await get_tree().process_frame
+
+func _retry_wait() -> void:
+	# Runs on real time: a failed load should retry even while paused.
+	var until := Time.get_ticks_msec() + int(SEQ_RETRY_WAIT * 1000.0)
+	while Time.get_ticks_msec() < until and not skip_current_episode:
+		await get_tree().process_frame
+
+func _stop_all_sound() -> void:
+	for id in actors:
+		actors[id]["speaking"] = false
+		if actors[id]["voice"]:
+			actors[id]["voice"].stop()
+	for path in ["LaughPlayer", "StingerPlayer"]:
+		var player := get_node_or_null(path) as AudioStreamPlayer
+		if player:
+			player.stop()
 
 func _handle_baked_event(ev: Dictionary) -> void:
+	# Every handler can start part-way in (event_elapsed > 0 after a seek) and
+	# must return promptly once _interrupted().
 	match ev.get("type", ""):
 		"set_scene":
 			await _set_scene(ev.get("scene", "apartment"))
-			await get_tree().create_timer(SEQ_SCENE_HOLD).timeout
-		"skit_boundary":
-			await get_tree().create_timer(SEQ_SKIT_INTRO_PAUSE).timeout
 		"play_audio":
 			await _play_baked_line(ev)
 		"trigger_laugh":
-			play_laugh()
-			await get_tree().create_timer(SEQ_LAUGH_WAIT + SEQ_POST_LAUGH_PAUSE).timeout
+			_cut_to_wide()
+			await _wait_while_paused()
+			if not _interrupted():
+				play_laugh()
 		"play_stinger":
-			play_stinger()
-			await get_tree().create_timer(SEQ_STINGER_GAP).timeout
+			_cut_to_wide()
+			await _wait_while_paused()
+			if not _interrupted():
+				play_stinger()
+	await _hold_until(_event_duration(ev))
 
 func _play_baked_line(ev: Dictionary) -> void:
 	var actor_id: String = ev.get("actor", "A")
 	var file: String = ev.get("file", "")
-	var text: String = str(ev.get("text", ""))
-	if file == "" or not actors.has(actor_id):
+	var clip_end := float(ev.get("duration_s", 0.0))
+	if file == "" or not actors.has(actor_id) or event_elapsed >= clip_end:
 		return
-	var url := _resolve_url(episode_base_url + file)
-	var bytes
-	if OS.has_feature("web"):
-		bytes = await _web_fetch("binary", url)
-	else:
-		var err = http_audio.request(url)
-		if err != OK:
-			print("Sequencer: failed to request audio ", file, " (", err, ")")
-			return
-		var res: Array = await http_audio.request_completed
-		if res[0] != HTTPRequest.RESULT_SUCCESS or res[1] != 200:
-			print("Sequencer: audio fetch failed for ", file)
-			return
-		bytes = res[3]
+	buffering = true
+	var bytes = await _fetch_audio(_resolve_url(episode_base_url + file))
+	buffering = false
+	if _interrupted():
+		return
 	if bytes == null:
+		event_elapsed = _event_duration(ev)  # skip a line that won't load
 		return
-	play_line(bytes, actor_id, text)
-	while actors[actor_id]["speaking"]:
-		await get_tree().process_frame
-	await get_tree().create_timer(SEQ_LINE_PAUSE).timeout
+	_cue_actor(actor_id)
+	await _wait_while_paused()
+	if _interrupted():
+		return
+	play_line(bytes, actor_id, str(ev.get("text", "")))
+	# The clock, not the player's `finished` signal, ends the line: it survives
+	# pausing and seeking, and can't hang on a degenerate clip.
+	await _hold_until(clip_end)
+	actors[actor_id]["speaking"] = false
+
+func _fetch_audio(url: String) -> Variant:
+	if OS.has_feature("web"):
+		return await _web_fetch("binary", url)
+	var err = http_audio.request(url)
+	if err != OK:
+		print("Sequencer: failed to request audio ", url, " (", err, ")")
+		return null
+	var res: Array = await http_audio.request_completed
+	if res[0] != HTTPRequest.RESULT_SUCCESS or res[1] != 200:
+		print("Sequencer: audio fetch failed for ", url)
+		return null
+	return res[3]
 
 func _update_actor(id: String, delta: float) -> void:
 	var data = actors[id]
@@ -520,9 +735,9 @@ func _update_actor(id: String, delta: float) -> void:
 			var look_basis = Basis.looking_at(dir_to_roommate.normalized(), Vector3.UP)
 			node.basis = node.basis.slerp(look_basis, 3.0 * delta)
 
-	if Time.get_ticks_msec() > data["next_decision_time"]:
+	if _now_ms() > data["next_decision_time"]:
 		_make_decision(id)
-		data["next_decision_time"] = Time.get_ticks_msec() + randi_range(10000, 30000)
+		data["next_decision_time"] = _now_ms() + randi_range(10000, 30000)
 
 func _nearest_other_id(id: String) -> String:
 	# Closest other actor by world distance (regions are far apart, so this keeps
@@ -616,23 +831,25 @@ func _kessler_enter() -> void:
 	data["anim"].speed_scale = ENTRANCE_SPEED / WALK_SPEED
 	# Keep _make_decision from interrupting the walk (it also early-returns on
 	# ENTERING; this covers the hand-off frame either way).
-	data["next_decision_time"] = Time.get_ticks_msec() + 15000
+	data["next_decision_time"] = _now_ms() + 15000
 
 func _make_mp3_stream(bytes: PackedByteArray) -> AudioStreamMP3:
 	var stream := AudioStreamMP3.new()
 	stream.data = bytes
 	return stream
 
-func play_line(mp3_bytes: PackedByteArray, actor_id: String, text: String = "") -> void:
-	if not actors.has(actor_id):
-		print("Sitcom: Ignoring play_audio for unknown actor '", actor_id, "'")
-		return
+func _cue_actor(actor_id: String) -> void:
 	# Kessler's first line of a grocery visit is his cue: burst in from offstage,
 	# already talking (the 3D voice approaching with him is part of the bit).
 	if actor_id == "K" and current_scene == "grocery" and actors["K"]["state"] == State.OFFSTAGE:
 		_kessler_enter()
 	_switch_camera(actor_id)
+	_update_active_camera()  # _process won't frame the shot if we're paused
 
+func play_line(mp3_bytes: PackedByteArray, actor_id: String, text: String = "") -> void:
+	if not actors.has(actor_id):
+		print("Sitcom: Ignoring play_audio for unknown actor '", actor_id, "'")
+		return
 	var stream := _make_mp3_stream(mp3_bytes)
 	# An empty/corrupt clip has no length and would never fire `finished`,
 	# leaving the mouth flapping forever. Skip it instead of getting stuck.
@@ -642,22 +859,20 @@ func play_line(mp3_bytes: PackedByteArray, actor_id: String, text: String = "") 
 	var voice_node = actors[actor_id].get("voice")
 	if voice_node:
 		voice_node.stream = stream
-		voice_node.play()
+		voice_node.play(event_elapsed)  # > 0 when seeking into the middle of a line
 
 	# Mouth flap is driven by _update_face while "speaking" is true;
 	# the body keeps its idle/walk/sit animation underneath.
-	# speak_until is a watchdog: if `finished` somehow never fires, the mouth
-	# still settles closed once the clip's duration (plus a margin) elapses.
 	actors[actor_id]["speaking"] = true
-	actors[actor_id]["speak_until"] = Time.get_ticks_msec() + int(stream.get_length() * 1000.0) + 800
 	# Only after the clip is confirmed playable — a skipped clip must never
 	# leave a stuck caption on screen.
 	_show_subtitle(actor_id, text)
 	print("Sitcom: Playing line for Actor ", actor_id)
 
 func _show_subtitle(actor_id: String, text: String) -> void:
-	# Empty text (old clients) or a missing label (scene without the UI) => no caption.
-	if subtitle_label == null or text == "":
+	# On the web the page draws captions itself, above its controls and with a
+	# CC toggle; this label is for editor/native builds.
+	if subtitle_label == null or text == "" or OS.has_feature("web"):
 		return
 	subtitle_label.text = ACTOR_NAMES.get(actor_id, actor_id) + ": " + text
 	subtitle_label.visible = true
@@ -709,8 +924,9 @@ func _play_clip(node_path: String, audio_path: String) -> void:
 	if not stream: return
 	var player = get_node_or_null(node_path)
 	if not player: return
+	if event_elapsed >= stream.get_length(): return  # seeked past the end of the clip
 	player.stream = stream
-	player.play()
+	player.play(event_elapsed)
 
 func play_laugh() -> void:
 	_cut_to_wide()
@@ -739,19 +955,24 @@ func _set_scene(scene_id: String) -> void:
 	var cfg = SCENES[scene_id]
 	active_cam = null
 	active_cam_target = null
-	_play_stinger_sound()
 
 	var ext := get_node_or_null(cfg["exterior_cam"]) as Camera3D
 	if ext:
 		ext.make_current()
-		var start := ext.position
-		var end := start + ext.transform.basis.x * 2.0  # slow lateral truck across the facade
-		var tw := create_tween()
-		tw.tween_property(ext, "position", end, ESTABLISH_PAN).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
-		await tw.finished
+	await _wait_while_paused()
+	if not _interrupted():
+		_play_stinger_sound()
+	var start := ext.position if ext else Vector3.ZERO
+	while event_elapsed < ESTABLISH_PAN and not _interrupted():
+		if ext:
+			# Slow lateral truck across the facade, eased in and out.
+			var k := 0.5 - 0.5 * cos(PI * event_elapsed / ESTABLISH_PAN)
+			ext.position = start + ext.transform.basis.x * 2.0 * k
+		await get_tree().process_frame
+	if ext:
 		ext.position = start  # reset framing for next time
-	else:
-		await get_tree().create_timer(ESTABLISH_PAN).timeout
+	if _interrupted():
+		return  # _restore_stage_at puts everyone where they belong
 
 	_teleport_to_scene(scene_id)
 	current_scene = scene_id
@@ -793,11 +1014,6 @@ func _teleport_to_scene(scene_id: String) -> void:
 		data["state"] = State.WANDERING
 		data["target"] = node.position
 		data["cur_anim"] = ""  # force walk/idle re-evaluation in the new spot
-		data["next_decision_time"] = Time.get_ticks_msec() + randi_range(2000, 5000)
+		data["next_decision_time"] = _now_ms() + randi_range(2000, 5000)
 		if data["body"]:
 			data["body"].position.y = 0.0
-
-func _on_voice_finished(id: String) -> void:
-	if actors.has(id):
-		actors[id]["speaking"] = false
-		actors[id]["speak_until"] = 0

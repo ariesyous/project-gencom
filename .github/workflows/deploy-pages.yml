@@ -73,6 +73,7 @@ jobs:
         run: |
           mkdir -p _site
           cp -r build/. _site/
+          cp -r player _site/player
           mkdir -p _site/shows
           cp -r shows/. _site/shows/
 
